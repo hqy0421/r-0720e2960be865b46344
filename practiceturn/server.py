@@ -1,8 +1,9 @@
 """Local HTTP entry point for the rehearsal desk."""
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,12 +14,15 @@ from .session import Conflict, Rehearsal
 from .store import Store
 from .persistence.production import ProductionStore
 from .review.production import ProductionAPI
+from .review.observation import ObservationAPI
 
 
 PACKAGE = Path(__file__).parent
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/app.js": ("app.js", "text/javascript"),
+    "/audio-bus.js": ("audio-bus.js", "text/javascript"),
+    "/observation.js": ("observation.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
     "/production.js": ("production.js", "text/javascript"),
     "/stage.js": ("stage.js", "text/javascript"),
@@ -38,6 +42,7 @@ def make_server(host, port, db_path, script_path=None, adapter=None):
     rehearsal = Rehearsal(script, adapter if adapter is not None else LocalAdapter())
     store = Store(db_path)
     production = ProductionAPI(ProductionStore(store), script)
+    observation = ObservationAPI(store)
 
     class Handler(BaseHTTPRequestHandler):
         def send_bytes(self, status, body, mime):
@@ -52,6 +57,54 @@ def make_server(host, port, db_path, script_path=None, adapter=None):
         def send_json(self, status, data):
             self.send_bytes(status, json.dumps(data, ensure_ascii=False).encode("utf-8"),
                             "application/json; charset=utf-8")
+
+        def send_media(self, body, mime):
+            """Serve audio with single-range support so players can seek.
+
+            The observation feature clamps playback to an interval by seeking
+            the media element; reliable byte ranges keep that precise in every
+            browser. Unknown/multi-range requests fall back to the full body.
+            """
+            total = len(body)
+            range_header = self.headers.get("Range", "").strip()
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header) if range_header else None
+            if match and (match.group(1) or match.group(2)):
+                start_text, end_text = match.group(1), match.group(2)
+                if not start_text:
+                    start = max(0, total - int(end_text))
+                    end = total - 1
+                else:
+                    start = int(start_text)
+                    end = total - 1 if not end_text else int(end_text)
+                if start >= total or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Content-Range", "bytes */" + str(total))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    return
+                end = min(end, total - 1)
+                chunk = body[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Range", "bytes " + str(start) + "-" + str(end) + "/" + str(total))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(total))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
 
         def read_body(self, limit):
             count = int(self.headers.get("Content-Length", 0))
@@ -91,6 +144,8 @@ def make_server(host, port, db_path, script_path=None, adapter=None):
             if path == "/api/script":
                 self.send_json(200, script.public)
                 return
+            if observation.dispatch(self, "GET", path):
+                return
             if production.dispatch(self, "GET", path):
                 return
             parts = path.strip("/").split("/")
@@ -101,18 +156,21 @@ def make_server(host, port, db_path, script_path=None, adapter=None):
                 self.send_json(200, rehearsal.view(store.get(room_id)))
             elif len(parts) == 4 and parts[3] == "review":
                 room, audio_events = store.review_data(room_id)
-                self.send_json(200, review(room, audio_events))
+                observation_marks = store.observation_get(room_id)["marks"]
+                self.send_json(200, review(room, audio_events, observation_marks))
             elif len(parts) == 5 and parts[3] == "audio":
                 event = find_event(store.get(room_id), parts[4])
                 if event["kind"] == "partner":
-                    self.send_bytes(200, cue_audio(event), "audio/wav")
+                    self.send_media(cue_audio(event), "audio/wav")
                 else:
                     mime, body = store.audio(room_id, parts[4])
-                    self.send_bytes(200, body, mime)
+                    self.send_media(body, mime)
             else:
                 raise KeyError(path)
 
         def post_route(self, path):
+            if observation.dispatch(self, "POST", path):
+                return
             if production.dispatch(self, "POST", path):
                 return
             parts = path.strip("/").split("/")

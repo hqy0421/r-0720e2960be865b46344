@@ -14,11 +14,13 @@ def find_event(room, event_id):
     raise KeyError(event_id)
 
 
-def review(room, audio_events):
+def review(room, audio_events, observation_marks=None):
+    marks_by_event = {mark["event_id"]: mark for mark in (observation_marks or [])}
     return [
         {"number": take["number"], "status": take["status"], "entries": [
             dict(event, audio="cue" if event["kind"] == "partner"
-                 else "recording" if event["id"] in audio_events else None)
+                 else "recording" if event["id"] in audio_events else None,
+                 observation_mark=marks_by_event.get(event["id"]))
             for event in take["events"]
         ]}
         for take in room["takes"]

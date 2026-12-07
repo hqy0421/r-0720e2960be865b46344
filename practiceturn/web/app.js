@@ -1,8 +1,10 @@
 import { setupProduction } from "./production.js";
+import { stopAllAudio, trackAudio, untrackAudio } from "./audio-bus.js";
+import { ObservationController } from "./observation.js";
 
 const byId = id => document.getElementById(id);
 const labels = {active: "进行中", paused: "已暂停", finished: "已排完", archived: "已封存"};
-const cuePlayer = new Audio();
+const cuePlayer = trackAudio(new Audio());
 let script;
 let room;
 let recording;
@@ -27,6 +29,9 @@ async function request(path, data) {
 function roomPath(id = room.id) {
   return "/api/rooms/" + id;
 }
+
+const observation = new ObservationController(() => roomPath());
+observation.mount(byId("observation"));
 
 function show(message) {
   byId("status").textContent = message;
@@ -75,8 +80,7 @@ function setRoles() {
 }
 
 function silence() {
-  cuePlayer.pause();
-  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  stopAllAudio();
 }
 
 function cueVoice(text) {
@@ -98,6 +102,7 @@ async function mutate(action, data = {}) {
 function renderReview(takes) {
   const review = byId("review");
   const open = new Set(Array.from(review.querySelectorAll("details[open]"), item => item.dataset.take));
+  review.querySelectorAll("audio").forEach(untrackAudio);
   review.replaceChildren();
   for (const take of [...takes].reverse()) {
     const panel = document.createElement("details");
@@ -108,6 +113,7 @@ function renderReview(takes) {
     const list = document.createElement("ol");
     for (const entry of take.entries) {
       const row = document.createElement("li");
+      row.dataset.eventId = entry.id;
       const time = (entry.at_ms / 1000).toFixed(1);
       row.textContent = time + " 秒 · " + entry.role + " · " + entry.line_id + " · " + entry.text;
       const detail = document.createElement("small");
@@ -120,6 +126,7 @@ function renderReview(takes) {
         player.preload = "none";
         player.src = roomPath() + "/audio/" + entry.id;
         player.setAttribute("aria-label", entry.role + " " + entry.line_id + " 的回听音频");
+        trackAudio(player);
         row.append(player);
         if (entry.audio === "cue") row.append(button("用本机语音读提示", () => {
           silence();
@@ -141,6 +148,7 @@ function loadHint() {
 
 async function render() {
   byId("desk").hidden = false;
+  await observation.syncRoom(room);
   const scene = selectedScene();
   byId("take").textContent = scene.title + " · 第 " + room.take + " 次 · " + labels[room.status];
   byId("pause").textContent = room.status === "paused" ? "继续" : "暂停";
@@ -180,7 +188,9 @@ async function render() {
 
 async function refreshRecordingReview() {
   byId("pending-audio").hidden = !pending;
-  renderReview(await request(roomPath() + "/review"));
+  const takes = await request(roomPath() + "/review");
+  renderReview(takes);
+  observation.attachToReview(takes);
 }
 
 async function savePending() {
